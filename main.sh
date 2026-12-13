@@ -909,14 +909,15 @@ exit 0
 EOF
     chmod +x /etc/update-motd.d/00-vps-welcome
 
+    local count_cmd="apt-get -s -o Debug::NoLocking=1 dist-upgrade 2>/dev/null | grep -c '^Inst ' > /var/cache/vps-updates-count || true"
+    printf 'APT::Update::Post-Invoke-Success { "%s"; };\nDPkg::Post-Invoke { "%s"; };\n' \
+        "$count_cmd" "$count_cmd" > /etc/apt/apt.conf.d/99vps-updates-count
+    sh -c "$count_cmd"
+
     cat > /etc/update-motd.d/90-vps-updates <<'EOF'
 #!/bin/sh
-c=/var/cache/vps-updates-count
-if [ ! -s $c ] || [ /var/lib/dpkg/status -nt $c ] || [ /var/lib/apt/lists -nt $c ]; then
-    apt-get -s -o Debug::NoLocking=1 dist-upgrade 2>/dev/null | grep -c '^Inst ' > $c
-fi
-n=$(cat $c)
-[ "$n" -gt 0 ] && printf '\n%s update(s) can be applied: apt upgrade\n' "$n"
+n=$(cat /var/cache/vps-updates-count 2>/dev/null)
+[ "${n:-0}" -gt 0 ] && printf '\n%s update(s) can be applied: apt upgrade\n' "$n"
 [ -f /var/run/reboot-required ] && printf '\n*** System restart required ***\n'
 exit 0
 EOF
