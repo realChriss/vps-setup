@@ -159,7 +159,7 @@ show_why() {
     done < <(
         grep -vE '^[[:space:]]*$' "$1" \
         | grep -viE '^(get:|hit:|ign:|reading |building |selecting |preparing |unpacking |setting up |processing triggers|extracting |\(reading database)' \
-        | tail -n 8
+        | tail -n 8 || true
     )
 }
 
@@ -841,13 +841,18 @@ remove_telemetry() {
     ok "crash reporting, popcon and landscape client gone"
 }
 
-disable_motd_news() {
+hide_motd_ads() {
+    local f
     if [[ -f /etc/default/motd-news ]]; then
         sed -i 's/^ENABLED=.*/ENABLED=0/' /etc/default/motd-news
     fi
     sysd disable --now motd-news.timer
     sysd disable --now motd-news.service
-    ok "motd news ads off"
+    # pro, livepatch and landscape plugs; the rest of the stock login screen stays
+    for f in 10-help-text 50-motd-news 80-livepatch 88-esm-announce 91-contract-ua-esm-status; do
+        if [[ -f "/etc/update-motd.d/$f" ]]; then chmod -x "/etc/update-motd.d/$f" || true; fi
+    done
+    ok "login screen ads off"
 }
 
 welcome_script() {
@@ -1000,7 +1005,7 @@ setup_login_screen() {
         if [[ ! -f "$d/00-vps-welcome" ]]; then
             skip "default kept"; return 0
         fi
-        rm -f "$d/00-vps-welcome" "$d/90-vps-updates" /etc/apt/apt.conf.d/99vps-updates-count
+        rm -f "$d/00-vps-welcome" "$d/90-vps-updates" /etc/apt/apt.conf.d/99vps-updates-count /var/cache/vps-updates-count
         for f in $STOCK_MOTD; do
             if [[ -f "$d/$f" ]]; then chmod +x "$d/$f" || true; fi
         done
@@ -1076,7 +1081,7 @@ debloat() {
     protect_core_packages
     remove_snap
     remove_telemetry
-    disable_motd_news
+    hide_motd_ads
     remove_ubuntu_pro
 }
 
@@ -1136,15 +1141,23 @@ install_zoxide() {
         step "zoxide"; skip "skipped"; return 0
     fi
     step "zoxide"
-    if command -v zoxide >/dev/null 2>&1 || [[ -x /root/.local/bin/zoxide ]]; then
-        skip "already installed"
+    if pkg_installed zoxide; then
+        skip "already installed from apt ($(zoxide --version 2>/dev/null))"
         return 0
     fi
 
-    if run "zoxide (upstream installer)" zoxide_upstream; then
+    local up=/root/.local/bin/zoxide have=""
+    if [[ -x "$up" ]]; then have="$("$up" --version 2>/dev/null | awk '{print $2}' || true)"; fi
+
+    # older apt builds (0.4.3 on ubuntu 22.04 / debian 12) are years stale, so upstream wins there
+    if apt_wins zoxide 0.9.0 "${have:-0}" && run "zoxide (apt)" apt_get install zoxide; then
+        # the upstream copy comes first in PATH and would shadow apt's
+        rm -f "$up"
+        ok "$(/usr/bin/zoxide --version 2>/dev/null || echo zoxide) from apt"
+    elif [[ -x "$up" ]]; then
+        skip "already installed in ~/.local/bin (${have:-unknown version}, apt has nothing newer)"
+    elif run "zoxide (upstream installer)" zoxide_upstream; then
         ok "$(/root/.local/bin/zoxide --version 2>/dev/null || echo zoxide) in ~/.local/bin"
-    elif run "zoxide (apt fallback)" apt_get install zoxide; then
-        ok "installed from apt"
     else
         warn "zoxide could not be installed"
     fi
@@ -1192,16 +1205,23 @@ install_eza() {
         step "eza"; skip "skipped"; return 0
     fi
     step "eza"
-
-    if command -v eza >/dev/null 2>&1; then
-        skip "already installed ($(eza_version))"
+    if pkg_installed eza; then
+        skip "already installed from apt ($(eza_version))"
         return 0
     fi
 
-    if run "eza (static build from github)" eza_upstream; then
+    local up=/usr/local/bin/eza have=""
+    if [[ -x "$up" ]]; then have="$(eza_version "$up")"; have="${have#v}"; fi
+
+    # the ls aliases use --classify=auto, which eza only has since 0.18
+    if apt_wins eza 0.18.0 "${have:-0}" && run "eza (apt)" apt_get install eza; then
+        # the github build comes first in PATH and would shadow apt's
+        rm -f "$up"
+        ok "eza $(eza_version /usr/bin/eza) from apt"
+    elif [[ -x "$up" ]]; then
+        skip "already installed (${have:-unknown version}, apt has nothing newer)"
+    elif run "eza (static build from github)" eza_upstream; then
         ok "eza $(eza_version /usr/local/bin/eza) in /usr/local/bin"
-    elif apt_has eza && run "eza (apt fallback)" apt_get install eza; then
-        ok "eza $(eza_version) from apt"
     else
         die "eza could not be installed — asked for, so stopping here"
     fi
@@ -1257,7 +1277,13 @@ install_bun() {
     step "bun"
 
     if [[ -x /root/.bun/bin/bun ]]; then
-        skip "already installed ($(/root/.bun/bin/bun --version 2>/dev/null))"
+        local before after
+        before="$(/root/.bun/bin/bun --version 2>/dev/null || true)"
+        if ! run "checking for a newer bun" as_root_home /root/.bun/bin/bun upgrade; then
+            warn "bun upgrade failed — retry later with: bun upgrade"; return 0
+        fi
+        after="$(/root/.bun/bin/bun --version 2>/dev/null || true)"
+        if [[ "$before" == "$after" ]]; then skip "already on the latest ($after)"; else ok "bun $before → $after"; fi
         return 0
     fi
 
@@ -1303,6 +1329,14 @@ apt_has() {
     [[ -n "$cand" && "$cand" != "(none)" ]]
 }
 
+# apt's build of $1 wins if it is at least $2 and not older than an installed upstream copy ($3)
+apt_wins() {
+    apt_has "$1" || return 1
+    local cand
+    cand="$(apt-cache policy "$1" 2>/dev/null | awk '/Candidate:/{print $2}')"
+    dpkg --compare-versions "$cand" ge "$2" && dpkg --compare-versions "$cand" ge "${3:-0}"
+}
+
 strip_ansi() { sed -E 's/\x1b\[[0-9;?]*[a-zA-Z]//g; s/[[:cntrl:]]//g'; }
 
 btop_version() {
@@ -1329,6 +1363,10 @@ install_btop() {
     fi
 }
 
+dtop_version() {
+    "${1:-dtop}" --version 2>/dev/null | awk 'NR==1 {print $NF; exit}' | strip_ansi || true
+}
+
 dtop_install() {
     as_root_home env DTOP_NO_MODIFY_PATH=1 sh -c \
         "curl --proto '=https' --tlsv1.2 -LsSf https://github.com/amir20/dtop/releases/latest/download/dtop-installer.sh | sh" \
@@ -1336,14 +1374,27 @@ dtop_install() {
     [[ -x /root/.local/bin/dtop ]]
 }
 
+# dtop update asks before replacing itself and has no --yes flag
+dtop_update() { printf 'y\n' | as_root_home /root/.local/bin/dtop update; }
+
 install_dtop() {
     if [[ "$INSTALL_DTOP" != true ]]; then
         step "dtop"; skip "skipped"; return 0
     fi
     step "dtop"
 
-    if [[ -x /root/.local/bin/dtop ]] || command -v dtop >/dev/null 2>&1; then
-        skip "already installed"
+    if [[ -x /root/.local/bin/dtop ]]; then
+        local before after
+        before="$(dtop_version /root/.local/bin/dtop)"
+        if ! run "checking for a newer dtop" dtop_update; then
+            warn "dtop update failed — retry later with: dtop update"; return 0
+        fi
+        after="$(dtop_version /root/.local/bin/dtop)"
+        if [[ "$before" == "$after" ]]; then skip "already on the latest ($after)"; else ok "dtop $before → $after"; fi
+        return 0
+    fi
+    if command -v dtop >/dev/null 2>&1; then
+        skip "already installed outside ~/.local/bin ($(dtop_version)), left alone"
         return 0
     fi
 
@@ -1476,7 +1527,8 @@ summary() {
     btop_v="$(btop_version)"
     [[ -n "$btop_v" ]] || btop_v="$(btop_version /usr/local/bin/btop)"
     f2b_v="$(fail2ban-client version 2>/dev/null | head -n1 || true)"
-    dtop_v="$({ dtop --version 2>/dev/null || /root/.local/bin/dtop --version 2>/dev/null; } | awk 'NR==1 {print $NF; exit}' | strip_ansi || true)"
+    dtop_v="$(dtop_version)"
+    [[ -n "$dtop_v" ]] || dtop_v="$(dtop_version /root/.local/bin/dtop)"
     bootcall_v="$(tr -d '[:space:]' < /opt/bootcall/VERSION 2>/dev/null || true)"
 
     printf '\n  %s%s%s\n' "$C_MINT" "$RULE" "$C_RESET"
@@ -1537,8 +1589,8 @@ main() {
     tune_journald
     install_fail2ban
     install_bootcall
-    debloat
     setup_login_screen
+    debloat
     install_omz
     install_zoxide
     install_eza
