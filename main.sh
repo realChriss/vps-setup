@@ -16,6 +16,9 @@ readonly JOURNALD_DROPIN="/etc/systemd/journald.conf.d/00-vps-setup.conf"
 readonly SWAPFILE="/swapfile"
 readonly BOOTCALL_INSTALLER="https://raw.githubusercontent.com/realChriss/bootcall/main/install.sh"
 readonly BOOTCALL_CONF="/etc/bootcall.conf"
+readonly LOGIN_THEMES=(rose frost ember mono)
+readonly STOCK_MOTD="00-header 10-help-text 10-uname 50-landscape-sysinfo 50-motd-news 80-livepatch \
+88-esm-announce 90-updates-available 91-contract-ua-esm-status 95-hwe-eol 98-reboot-required"
 
 readonly PROTECTED_PKGS="\
 openssh-server openssh-client openssh-sftp-server sudo systemd systemd-sysv systemd-resolved \
@@ -31,6 +34,7 @@ TZ_NEW=""
 INSTALL_BOOTCALL=false
 BOOTCALL_TOKEN=""
 BOOTCALL_CHAT_ID=""
+LOGIN_THEME=""
 
 WARNINGS=()
 LOG=""
@@ -324,6 +328,8 @@ gather_answers() {
         DO_DEBLOAT=false
     fi
 
+    ask_login_theme
+
     confirm "zoxide?" y && INSTALL_ZOXIDE=true || INSTALL_ZOXIDE=false
     confirm "eza (takes over ls)?" y && INSTALL_EZA=true || INSTALL_EZA=false
     confirm "docker + compose?" y && INSTALL_DOCKER=true || INSTALL_DOCKER=false
@@ -354,6 +360,7 @@ gather_answers() {
     plan_row true "2 GB swap file (unless swap exists)"
     plan_row true "journal capped at 200 MB"
     plan_row "$DO_DEBLOAT" "snap, telemetry & pro ads out"
+    plan_row "$([[ -n "$LOGIN_THEME" ]] && echo true || echo false)" "custom login screen${LOGIN_THEME:+, $LOGIN_THEME theme}"
     plan_row true "zsh + oh my zsh + plugins"
     plan_row "$INSTALL_ZOXIDE" "zoxide"
     plan_row "$INSTALL_EZA" "eza (aliased over ls, dotfiles shown)"
@@ -365,7 +372,7 @@ gather_answers() {
     plan_row "$INSTALL_BOOTCALL" "bootcall telegram ping on boot${BOOTCALL_CHAT_ID:+ (chat $BOOTCALL_CHAT_ID)}"
     plan_row "$([[ ${#NEW_KEYS[@]} -gt 0 ]] && echo true || echo false)" "add ${#NEW_KEYS[@]} ssh key(s) for root"
     plan_row "$SSH_KEYS_ONLY" "ssh keys only, password login off"
-    plan_row true "server name $C_B$PROMPT_NAME$C_RESET (prompt + login screen)"
+    plan_row true "server name $C_B$PROMPT_NAME$C_RESET (prompt${LOGIN_THEME:+ + login screen})"
     plan_row "$([[ -n "$TZ_NEW" ]] && echo true || echo false)" "timezone ${TZ_NEW:-unchanged}"
     printf '\n'
 
@@ -393,7 +400,7 @@ set_prompt_name() {
     if [[ "$PROMPT_NAME" != "$(real_host)" ]]; then
         printf "HOST='%s'\n" "$PROMPT_NAME" >> "$ZSHENV"
     fi
-    ok "server name $C_B$PROMPT_NAME$C_RESET in the prompt and login screen"
+    ok "server name $C_B$PROMPT_NAME$C_RESET in the prompt${LOGIN_THEME:+ and login screen}"
 }
 
 valid_tz() {
@@ -834,27 +841,20 @@ remove_telemetry() {
     ok "crash reporting, popcon and landscape client gone"
 }
 
-tune_motd() {
-    local f
+disable_motd_news() {
     if [[ -f /etc/default/motd-news ]]; then
         sed -i 's/^ENABLED=.*/ENABLED=0/' /etc/default/motd-news
     fi
     sysd disable --now motd-news.timer
     sysd disable --now motd-news.service
+    ok "motd news ads off"
+}
 
-    for f in 00-header 10-help-text 50-landscape-sysinfo 50-motd-news 80-livepatch 88-esm-announce \
-             90-updates-available 91-contract-ua-esm-status 95-hwe-eol 98-reboot-required; do
-        if [[ -f "/etc/update-motd.d/$f" ]]; then
-            chmod -x "/etc/update-motd.d/$f" || true
-        fi
-    done
-
-    if [[ -f /etc/update-motd.d/91-release-upgrade ]]; then
-        chmod +x /etc/update-motd.d/91-release-upgrade || true
-    fi
-
-    cat > /etc/update-motd.d/00-vps-welcome <<'EOF'
+welcome_script() {
+    cat <<'EOF'
 #!/bin/sh
+# login screen from vps-setup — themes: rose frost ember mono
+theme=${VPS_MOTD_THEME:-__THEME__}
 name=$(sed -n "s/^HOST='\(.*\)'$/\1/p" /root/.zshenv 2>/dev/null | tail -n1)
 [ -n "$name" ] || name=$(hostname)
 . /etc/os-release
@@ -865,40 +865,66 @@ up=${up%.*}
 disk=$(df -Pk / | awk 'NR == 2 { print $3, $3 + $4 }')
 ip=$(hostname -I 2>/dev/null | cut -d' ' -f1)
 
-awk -v name="$name" -v os="$PRETTY_NAME" \
+awk -v theme="$theme" -v name="$name" -v os="$PRETTY_NAME" \
     -v loadavg="$load" -v cpus="$(getconf _NPROCESSORS_ONLN)" \
     -v up="$up" -v disk="$disk" -v ip="$ip" '
 function rep(s, n,   o) { o = ""; while (n-- > 0) o = o s; return o }
 function h(k) { return k >= 1048576 ? sprintf("%.1fG", k / 1048576) : sprintf("%dM", k / 1024) }
-function tone(pct) { return pct >= 85 ? ROSE : pct >= 60 ? PEACH : MINT }
-function row(label, value) { printf "    %s%-7s%s %s\n", GREY, label, R, value }
-function meter(label, pct, detail,   n) {
-    n = int(pct * 16 / 100 + 0.5); if (n > 16) n = 16
-    row(label, tone(pct) rep("━", n) R DIM rep("━", 16 - n) R "  " tone(pct) sprintf("%3d%%", pct) R "  " DIM detail R)
+function pct(used, all) { return all > 0 ? used * 100 / all : 0 }
+function c(n) { return E "[38;5;" n "m" }
+function tone(p) { return p >= 85 ? BAD : p >= 60 ? WARN : OK }
+function bar(p,   n) {
+    n = int(p * BW / 100 + 0.5); if (n > BW) n = BW
+    return tone(p) rep(FULL, n) R EMPTYC rep(EMPTY, BW - n) R "  "
 }
-function usage(label, used, all) { meter(label, all > 0 ? used * 100 / all : 0, h(used) " / " h(all)) }
+function meter(label, p, detail) {
+    printf "%s%s%-7s%s %s%s%3d%%%s  %s%s%s\n", IND, LABC, label, R, (BW > 0 ? bar(p) : ""), tone(p), p, R, DIM, detail, R
+}
+function usage(label, used, all) { meter(label, pct(used, all), h(used) " / " h(all)) }
+
+function rose(   P, L, I, il, w) {
+    P = c(211)
+    L = length("welcome to " name); I = length(ip); il = length(os " . up " upt)
+    w = L + (I > 0 ? I + 2 : 0) + 7; if (il + 7 > w) w = il + 7; if (w < 46) w = 46
+    printf "\n  %s╭%s╮%s\n", P, rep("─", w), R
+    printf "  %s│%s  %s✦%s  %swelcome to%s %s%s%s%s%s%s%s  %s│%s\n", P, R, c(141), R, LABC, R, B P, name, R, rep(" ", w - L - I - 7), DIM, ip, R, P, R
+    printf "  %s│%s     %s%s · up %s%s%s%s│%s\n", P, R, DIM, os, upt, R, rep(" ", w - il - 5), P, R
+    printf "  %s╰%s╯%s\n", P, rep("─", w), R
+}
+function frost(   A, pad) {
+    A = c(110); OK = c(116); WARN = c(222); BAD = c(210)
+    FULL = "▰"; EMPTY = "▱"; EMPTYC = c(238); BW = 12; LABC = c(246)
+    pad = 40 - length(name) - length(ip); if (pad < 2) pad = 2
+    printf "\n  %s▍%s %s%s%s%s%s%s\n", A, R, B c(255), name, R, rep(" ", pad), DIM ip, R
+    printf "  %s▍%s %s%s · up %s%s\n\n", A, R, LABC, os, upt, R
+}
+function ember(   F, pad) {
+    F = c(173); OK = c(150); WARN = c(215); BAD = c(203)
+    FULL = EMPTY = "●"; EMPTYC = c(238); BW = 10; LABC = c(180); IND = "     "
+    pad = 40 - length(name); if (pad < 4) pad = 4
+    printf "\n  %s──%s %s%s%s %s%s%s\n", F, R, B c(223), name, R, F, rep("─", pad), R
+    printf "     %s%s · up %s%s%s\n\n", DIM, os, upt, (ip != "" ? " · " ip : ""), R
+}
+function mono() {
+    OK = WARN = ""; BAD = B; BW = 0; LABC = DIM; IND = "  "
+    printf "\n  %s%s%s  %s%s · up %s%s%s\n\n", B, name, R, DIM, os, upt, (ip != "" ? " · " ip : ""), R
+}
+
 /^MemTotal:/     { mt = $2 }
 /^MemAvailable:/ { ma = $2 }
 /^SwapTotal:/    { st = $2 }
 /^SwapFree:/     { sf = $2 }
 END {
     E = sprintf("%c", 27); R = E "[0m"; B = E "[1m"; DIM = E "[2m"
-    PINK = E "[38;5;211m"; MAUVE = E "[38;5;141m"; GREY = E "[38;5;245m"
-    MINT = E "[38;5;114m"; PEACH = E "[38;5;216m"; ROSE = E "[38;5;210m"
-
     d = int(up / 86400); hr = int(up % 86400 / 3600); m = int(up % 3600 / 60)
     upt = d > 0 ? d "d " hr "h" : hr > 0 ? hr "h " m "m" : m "m"
 
-    L = length("welcome to " name); I = length(ip)
-    il = length(os " . up " upt)
-    w = L + (I > 0 ? I + 2 : 0) + 7; if (il + 7 > w) w = il + 7; if (w < 46) w = 46
+    # rose look by default, each theme overrides what it changes
+    OK = c(114); WARN = c(216); BAD = c(210); LABC = c(245); IND = "    "
+    FULL = EMPTY = "━"; EMPTYC = DIM; BW = 16
+    if (theme == "frost") frost(); else if (theme == "ember") ember(); else if (theme == "mono") mono(); else rose()
 
-    printf "\n  %s╭%s╮%s\n", PINK, rep("─", w), R
-    printf "  %s│%s  %s✦%s  %swelcome to%s %s%s%s%s%s%s%s%s  %s│%s\n", PINK, R, MAUVE, R, GREY, R, B, PINK, name, R, rep(" ", w - L - I - 7), DIM, ip, R, PINK, R
-    printf "  %s│%s     %s%s · up %s%s%s%s│%s\n", PINK, R, DIM, os, upt, R, rep(" ", w - il - 5), PINK, R
-    printf "  %s╰%s╯%s\n", PINK, rep("─", w), R
-
-    meter("cpu", cpus > 0 ? loadavg * 100 / cpus : 0, cpus " cores")
+    meter("cpu", pct(loadavg, cpus), cpus " cores")
     usage("memory", mt - ma, mt)
     split(disk, dk, " "); usage("disk", dk[1], dk[2])
     if (st > 0) usage("swap", st - sf, st)
@@ -907,22 +933,107 @@ END {
 
 exit 0
 EOF
-    chmod +x /etc/update-motd.d/00-vps-welcome
+}
 
+pick_theme_keys() {
+    local n=${#LOGIN_THEMES[@]} i=0 lines=0 key rest frame t previews=()
+    for t in "${LOGIN_THEMES[@]}"; do
+        previews+=("$(welcome_script | VPS_MOTD_THEME="$t" sh 2>/dev/null || true)")
+    done
+
+    printf '\033[?25l'
+    while true; do
+        if (( lines > 0 )); then printf '\033[%dA\033[J' "$lines"; fi
+        frame="$(printf '\n    %s‹%s %s%s%s %s›%s  %s%d/%d%s\n%s\n\n    %s← → to switch, enter to pick%s' \
+            "$C_DIM" "$C_RESET" "$C_B$C_PINK" "${LOGIN_THEMES[i]}" "$C_RESET" "$C_DIM" "$C_RESET" \
+            "$C_DIM" $((i + 1)) "$n" "$C_RESET" "${previews[i]}" "$C_DIM" "$C_RESET")"
+        printf '%s\n' "$frame"
+        lines=$(printf '%s\n' "$frame" | wc -l)
+
+        IFS= read -rsn1 key < /dev/tty || key=""
+        if [[ "$key" == $'\e' ]]; then
+            IFS= read -rsn2 -t 0.1 rest < /dev/tty || rest=""
+            key+="$rest"
+        fi
+        case "$key" in
+            $'\e[C'|$'\eOC'|l|d) i=$(( (i + 1) % n )) ;;
+            $'\e[D'|$'\eOD'|h|a) i=$(( (i + n - 1) % n )) ;;
+            '') break ;;
+        esac
+    done
+    printf '\033[%dA\033[J\033[?25h' "$lines"
+
+    LOGIN_THEME="${LOGIN_THEMES[i]}"
+    printf '    %s%s%s theme %s%s%s\n' "$C_PINK" "$S_TIP" "$C_RESET" "$C_B" "$LOGIN_THEME" "$C_RESET"
+}
+
+pick_theme_list() {
+    local t i=0 pick
+    for t in "${LOGIN_THEMES[@]}"; do
+        i=$((i + 1))
+        printf '\n      %s%d%s %s%s%s' "$C_PINK" "$i" "$C_RESET" "$C_B" "$t" "$C_RESET"
+        welcome_script | VPS_MOTD_THEME="$t" sh || true
+    done
+    while true; do
+        pick="$(ask "$(printf '    %s%s%s theme %s[1-%d, default 1] %s' \
+            "$C_PINK" "$S_TIP" "$C_RESET" "$C_DIM" "$i" "$C_RESET")" 1)"
+        if [[ "$pick" =~ ^[0-9]+$ ]] && (( pick >= 1 && pick <= i )); then
+            LOGIN_THEME="${LOGIN_THEMES[pick - 1]}"; return 0
+        fi
+        printf '      %sa number from 1 to %d%s\n' "$C_DIM" "$i" "$C_RESET" >&2
+    done
+}
+
+ask_login_theme() {
+    confirm "custom login screen? (no keeps the default one)" y || return 0
+    if [[ "$FANCY" == true && -r /dev/tty ]]; then pick_theme_keys; else pick_theme_list; fi
+}
+
+setup_login_screen() {
+    local f d=/etc/update-motd.d
+    step "login screen"
+    if [[ ! -d "$d" ]]; then
+        warn "no $d here — login screen untouched"; return 0
+    fi
+
+    if [[ -z "$LOGIN_THEME" ]]; then
+        if [[ ! -f "$d/00-vps-welcome" ]]; then
+            skip "default kept"; return 0
+        fi
+        rm -f "$d/00-vps-welcome" "$d/90-vps-updates" /etc/apt/apt.conf.d/99vps-updates-count
+        for f in $STOCK_MOTD; do
+            if [[ -f "$d/$f" ]]; then chmod +x "$d/$f" || true; fi
+        done
+        ok "custom login screen removed, the default one is back"
+        return 0
+    fi
+
+    for f in $STOCK_MOTD; do
+        if [[ -f "$d/$f" ]]; then chmod -x "$d/$f" || true; fi
+    done
+    if [[ -f "$d/91-release-upgrade" ]]; then
+        chmod +x "$d/91-release-upgrade" || true
+    fi
+
+    welcome_script | sed "s/__THEME__/$LOGIN_THEME/" > "$d/00-vps-welcome"
+    chmod +x "$d/00-vps-welcome"
+
+    # count pending updates after apt runs, not at login: apt-get -s takes seconds on a cold cache
     local count_cmd="apt-get -s -o Debug::NoLocking=1 dist-upgrade 2>/dev/null | grep -c '^Inst ' > /var/cache/vps-updates-count || true"
     printf 'APT::Update::Post-Invoke-Success { "%s"; };\nDPkg::Post-Invoke { "%s"; };\n' \
         "$count_cmd" "$count_cmd" > /etc/apt/apt.conf.d/99vps-updates-count
     sh -c "$count_cmd"
 
-    cat > /etc/update-motd.d/90-vps-updates <<'EOF'
+    cat > "$d/90-vps-updates" <<'EOF'
 #!/bin/sh
 n=$(cat /var/cache/vps-updates-count 2>/dev/null)
 [ "${n:-0}" -gt 0 ] && printf '\n%s update(s) can be applied: apt upgrade\n' "$n"
 [ -f /var/run/reboot-required ] && printf '\n*** System restart required ***\n'
 exit 0
 EOF
-    chmod +x /etc/update-motd.d/90-vps-updates
-    ok "motd: welcome + live stats, pending updates and reboot notice"
+    chmod +x "$d/90-vps-updates"
+    ok "$LOGIN_THEME theme with live stats, pending updates and reboot notice"
+    note "switch later: change theme= in $d/00-vps-welcome (rose frost ember mono)"
 }
 
 remove_ubuntu_pro() {
@@ -965,7 +1076,7 @@ debloat() {
     protect_core_packages
     remove_snap
     remove_telemetry
-    tune_motd
+    disable_motd_news
     remove_ubuntu_pro
 }
 
@@ -1427,6 +1538,7 @@ main() {
     install_fail2ban
     install_bootcall
     debloat
+    setup_login_screen
     install_omz
     install_zoxide
     install_eza
